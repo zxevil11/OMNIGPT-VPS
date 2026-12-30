@@ -1,0 +1,25 @@
+# Runtime state & secrets (never commit sessions or API keys)
+.env
+cookies.json
+*_cookies.json
+browser_data/
+browser_data_claude/
+data/
+logs/
+downloads/
+
+# Python & PyInstaller artifacts
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+.venv-build/
+venv/
+build/
+dist/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

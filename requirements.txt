@@ -1,0 +1,18 @@
+# Core browser automation (stealth headless Chromium)
+patchright>=1.58
+playwright-stealth>=2.0.2
+
+# CLI & Rich terminal interface
+typer>=0.12
+rich>=13.0
+
+# Embedded OpenAI-compatible API server
+fastapi>=0.115
+uvicorn>=0.32
+
+# Data & Config
+pydantic>=2.5
+python-dotenv>=1.0
+
+# Build dependency (for compiling standalone Linux/Windows binary)
+pyinstaller>=6.10

@@ -1,0 +1,99 @@
+name: Build & Release Linux VPS Binary
+
+on:
+  push:
+    branches: [main, master]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux:
+    name: Build Linux x86_64 VPS Binary
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Compile standalone Linux binary
+        run: |
+          pyinstaller --clean --noconfirm omnigpt.spec
+          mv dist/omnigpt dist/omnigpt-linux-x86_64
+          chmod +x dist/omnigpt-linux-x86_64
+
+      - name: Smoke test compiled Linux binary (headless VPS check)
+        run: |
+          ./dist/omnigpt-linux-x86_64 version
+          ./dist/omnigpt-linux-x86_64 --help
+          ./dist/omnigpt-linux-x86_64 doctor
+          ./dist/omnigpt-linux-x86_64 keys create ci-smoke-key
+          ./dist/omnigpt-linux-x86_64 keys list
+
+      - name: Upload Linux binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: omnigpt-linux-x86_64
+          path: dist/omnigpt-linux-x86_64
+
+  build-windows:
+    name: Build Windows x86_64 Binary
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Compile standalone Windows binary
+        run: |
+          pyinstaller --clean --noconfirm omnigpt.spec
+          mv dist/omnigpt.exe dist/omnigpt-windows-x86_64.exe
+
+      - name: Smoke test Windows binary
+        run: |
+          .\dist\omnigpt-windows-x86_64.exe version
+          .\dist\omnigpt-windows-x86_64.exe doctor
+
+      - name: Upload Windows binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: omnigpt-windows-x86_64
+          path: dist/omnigpt-windows-x86_64.exe
+
+  release:
+    name: Publish GitHub Release
+    needs: [build-linux, build-windows]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Create Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            artifacts/omnigpt-linux-x86_64/omnigpt-linux-x86_64
+            artifacts/omnigpt-windows-x86_64/omnigpt-windows-x86_64.exe
+          generate_release_notes: true

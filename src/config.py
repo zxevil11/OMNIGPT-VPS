@@ -61,6 +61,31 @@ def _resolve_path(env_key: str, default_rel: str) -> Path:
     return p.resolve() if p.is_absolute() else (_DATA_ROOT / p).resolve()
 
 
+def _auto_default_workers() -> int:
+    """Pick a RAM-safe concurrent worker count when OMNIGPT_WORKERS is not explicitly pinned."""
+    raw = os.getenv("OMNIGPT_WORKERS", "auto").strip().lower()
+    if raw and raw != "auto":
+        try:
+            return max(1, min(8, int(raw)))
+        except ValueError:
+            pass
+    # Detect total RAM on Linux (/proc/meminfo) so small 1-2GB free-tier VPSes never OOM
+    try:
+        if os.path.exists("/proc/meminfo"):
+            for line in Path("/proc/meminfo").read_text(encoding="utf-8", errors="ignore").splitlines():
+                if line.startswith("MemTotal:"):
+                    kb = int(line.split()[1])
+                    gb = kb / (1024 * 1024)
+                    if gb < 2.5:
+                        return 1
+                    if gb < 5.0:
+                        return 2
+                    return 3
+    except Exception:
+        pass
+    return 3
+
+
 class Config:
     """All project settings in one place."""
 
@@ -103,11 +128,19 @@ class Config:
     LOG_LEVEL: str = os.getenv("LOG_LEVEL", "INFO")
     VERBOSE: bool = os.getenv("VERBOSE", "false").lower() == "true"
 
-    # API Server
+    # API Server & Concurrency / Traffic Control
     API_HOST: str = os.getenv("API_HOST", "0.0.0.0")
     API_PORT: int = int(os.getenv("API_PORT", "8000"))
     RATE_LIMIT_SECONDS: int = int(os.getenv("RATE_LIMIT_SECONDS", "5"))
     API_TOKEN: str = os.getenv("API_TOKEN", "dummy123")
+    # Strict API auth: reject unknown sk-... keys (require DB-issued sk-omni_... or exact API_TOKEN)
+    STRICT_API_AUTH: bool = os.getenv("STRICT_API_AUTH", "true").lower() == "true"
+    # Parallel browser-tab workers for simultaneous API requests (1..8, or "auto" based on RAM)
+    OMNIGPT_WORKERS: int = _auto_default_workers()
+    # Max requests queued waiting for a free worker before returning 429
+    OMNIGPT_MAX_QUEUE: int = max(1, int(os.getenv("OMNIGPT_MAX_QUEUE", "50")))
+    # Max seconds a queued request waits for a free worker before returning 503
+    OMNIGPT_QUEUE_TIMEOUT: float = max(5.0, float(os.getenv("OMNIGPT_QUEUE_TIMEOUT", "120")))
 
     # Dashboard Admin Auth
     ADMIN_USERNAME: str = os.getenv("ADMIN_USERNAME", "")
@@ -191,6 +224,14 @@ class Config:
             cls.ADMIN_USERNAME = value
         elif key == "ADMIN_PASSWORD":
             cls.ADMIN_PASSWORD = value
+        elif key == "OMNIGPT_WORKERS":
+            cls.OMNIGPT_WORKERS = max(1, min(8, int(value)))
+        elif key == "OMNIGPT_MAX_QUEUE":
+            cls.OMNIGPT_MAX_QUEUE = max(1, int(value))
+        elif key == "OMNIGPT_QUEUE_TIMEOUT":
+            cls.OMNIGPT_QUEUE_TIMEOUT = max(5.0, float(value))
+        elif key == "STRICT_API_AUTH":
+            cls.STRICT_API_AUTH = value.lower() == "true"
 
     @classmethod
     def as_dict(cls) -> dict[str, str]:
@@ -200,6 +241,10 @@ class Config:
             "API_HOST": cls.API_HOST,
             "API_PORT": str(cls.API_PORT),
             "API_TOKEN": cls.API_TOKEN,
+            "STRICT_API_AUTH": str(cls.STRICT_API_AUTH).lower(),
+            "OMNIGPT_WORKERS": str(cls.OMNIGPT_WORKERS),
+            "OMNIGPT_MAX_QUEUE": str(cls.OMNIGPT_MAX_QUEUE),
+            "OMNIGPT_QUEUE_TIMEOUT": str(cls.OMNIGPT_QUEUE_TIMEOUT),
             "HEADLESS": str(cls.HEADLESS).lower(),
             "VPS_USE_XVFB": cls.VPS_USE_XVFB,
             "BROWSER_DATA_DIR": str(cls.browser_profile_dir()),

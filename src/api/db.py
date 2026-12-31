@@ -14,8 +14,13 @@ DB_DIR.mkdir(parents=True, exist_ok=True)
 DB_PATH = DB_DIR / "gateway.db"
 
 def get_db_connection():
-    conn = sqlite3.connect(str(DB_PATH))
+    conn = sqlite3.connect(str(DB_PATH), timeout=15.0)
     conn.row_factory = sqlite3.Row
+    try:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+    except Exception:
+        pass
     return conn
 
 def init_db():
@@ -242,15 +247,64 @@ def get_stats() -> Dict[str, Any]:
         "avg_latency_ms": int(avg_latency)
     }
 
-def check_rpm(key_id: int, rpm_limit: int) -> bool:
-    """Verify if the key has exceeded its request per minute limit."""
+def get_api_key_by_id(key_id: int) -> Optional[Dict[str, Any]]:
+    """Fetch an API key record by numeric ID (without exposing key_hash)."""
     conn = get_db_connection()
     cursor = conn.cursor()
-    one_minute_ago = (datetime.datetime.utcnow() - datetime.timedelta(minutes=1)).isoformat()
-    cursor.execute("""
-        SELECT COUNT(*) FROM gateway_logs 
-        WHERE api_key_id = ? AND created_at > ?
-    """, (key_id, one_minute_ago))
-    count = cursor.fetchone()[0]
+    cursor.execute(
+        "SELECT id, key_prefix, name, active, created_at, last_used_at, requests_today, "
+        "requests_total, rpm_limit, daily_limit, expires_at, notes, credits "
+        "FROM api_keys WHERE id = ?",
+        (key_id,),
+    )
+    row = cursor.fetchone()
     conn.close()
-    return count < rpm_limit
+    return dict(row) if row else None
+
+
+def get_rpm_usage(key_id: int, rpm_limit: int) -> tuple[bool, int, int, int]:
+    """Return (allowed, used_in_last_min, remaining, reset_seconds)."""
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    now = datetime.datetime.utcnow()
+    one_minute_ago = (now - datetime.timedelta(minutes=1)).isoformat()
+    cursor.execute(
+        "SELECT COUNT(*), MIN(created_at) FROM gateway_logs WHERE api_key_id = ? AND created_at > ?",
+        (key_id, one_minute_ago),
+    )
+    row = cursor.fetchone()
+    conn.close()
+    used = int(row[0] or 0)
+    oldest = row[1]
+    remaining = max(0, rpm_limit - used)
+    reset_s = 60
+    if oldest:
+        try:
+            oldest_dt = datetime.datetime.fromisoformat(oldest)
+            elapsed = (now - oldest_dt).total_seconds()
+            reset_s = max(1, int(60 - elapsed))
+        except Exception:
+            reset_s = 60
+    return (used < rpm_limit), used, remaining, reset_s
+
+
+def get_daily_usage(key_id: int, daily_limit: int) -> tuple[bool, int, int]:
+    """Return (allowed, used_last_24h, remaining) for per-key daily quota."""
+    if not daily_limit or daily_limit <= 0:
+        return True, 0, 999999
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    day_ago = (datetime.datetime.utcnow() - datetime.timedelta(hours=24)).isoformat()
+    cursor.execute(
+        "SELECT COUNT(*) FROM gateway_logs WHERE api_key_id = ? AND created_at > ? AND status < 429",
+        (key_id, day_ago),
+    )
+    used = int(cursor.fetchone()[0] or 0)
+    conn.close()
+    return (used < daily_limit), used, max(0, daily_limit - used)
+
+
+def check_rpm(key_id: int, rpm_limit: int) -> bool:
+    """Verify if the key has exceeded its request per minute limit."""
+    allowed, _, _, _ = get_rpm_usage(key_id, rpm_limit)
+    return allowed

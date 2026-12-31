@@ -96,10 +96,14 @@ class ToggleRequest(BaseModel):
 
 @dashboard_router.get("/api/dashboard/stats", dependencies=[Depends(require_admin)])
 async def api_stats():
-    """Retrieve aggregate status statistics."""
+    """Retrieve aggregate status statistics + live concurrent worker pool telemetry."""
     try:
+        from src.api.server import get_gateway_state
         stats = get_stats()
         stats["provider"] = Config.PROVIDER
+        gw = get_gateway_state()
+        stats["gateway_state"] = gw.get("state", "unknown")
+        stats["worker_pool"] = gw.get("worker_pool", {})
         return stats
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
@@ -165,17 +169,11 @@ async def api_logs():
 
 @dashboard_router.get("/api/dashboard/providers", dependencies=[Depends(require_admin)])
 async def api_providers():
-    """Check provider status and return connection health details."""
+    """Return non-blocking cached provider + worker pool health details."""
     try:
-        # Check active provider health
-        from src.api.routes import _browser
-        browser_active = False
-        if _browser:
-            try:
-                browser_active = await _browser.is_logged_in()
-            except Exception:
-                pass
-                
+        from src.api.server import get_gateway_state
+        gw = get_gateway_state()
+        browser_active = bool(gw.get("logged_in", False))
         return {
             "providers": [
                 {
@@ -183,7 +181,9 @@ async def api_providers():
                     "status": "online" if browser_active else "offline",
                     "active": True,
                     "type": Config.PROVIDER,
-                    "target_url": Config.provider_url()
+                    "target_url": Config.provider_url(),
+                    "browser_mode": gw.get("browser_mode", "headless"),
+                    "worker_pool": gw.get("worker_pool", {}),
                 }
             ]
         }

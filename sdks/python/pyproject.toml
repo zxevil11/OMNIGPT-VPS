@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "omnigpt-sdk"
+version = "1.0.0"
+description = "Official zero-dependency Python SDK for OmniGPT VPS API Gateway (sync, async, streaming, multi-turn)."
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.9"
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/zxevil11/OMNIGPT-VPS"
+Repository = "https://github.com/zxevil11/OMNIGPT-VPS"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["omnigpt_sdk*"]

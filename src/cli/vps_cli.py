@@ -309,6 +309,13 @@ def _render_status(gw: EmbeddedGateway, model: str, turns: int) -> None:
     tbl.add_row("OpenAI API Base", f"http://{Config.API_HOST}:{Config.API_PORT}/v1")
     tbl.add_row("Dashboard URL", f"http://{Config.API_HOST}:{Config.API_PORT}/dashboard")
     tbl.add_row("Browser Backend", br_badge)
+    pool_stats = state.get("worker_pool") or {}
+    if pool_stats:
+        tbl.add_row(
+            "Worker Pool",
+            f"{pool_stats.get('workers_active', 0)}/{pool_stats.get('workers_max', Config.OMNIGPT_WORKERS)} active "
+            f"({pool_stats.get('workers_busy', 0)} busy, queue {pool_stats.get('queue_depth', 0)}/{pool_stats.get('max_queue', Config.OMNIGPT_MAX_QUEUE)})",
+        )
     tbl.add_row("Provider / Model", f"{Config.PROVIDER} / {model}")
     tbl.add_row("Data Directory", str(Config.DATA_ROOT))
     tbl.add_row("Active API Keys", str(stats["active_keys"]))
@@ -999,10 +1006,26 @@ def cmd_keys_list() -> None:
 
 
 @keys_app.command("create")
-def cmd_keys_create(name: str = typer.Argument(..., help="Label for the new API key")) -> None:
-    """Create a new sk-omni_... API key."""
+def cmd_keys_create(
+    name: str = typer.Argument(..., help="Label for the new API key"),
+    rpm: int = typer.Option(60, "--rpm", help="Requests per minute limit"),
+    daily: int = typer.Option(1000, "--daily", help="Daily request limit"),
+) -> None:
+    """Create a new sk-omni_... API key with custom RPM and daily quotas."""
     _configure_stdio()
-    _handle_keys_command(f"create {shlex.quote(name)}")
+    init_db()
+    res = generate_api_key(name=name, rpm_limit=rpm, daily_limit=daily)
+    console.print(
+        Panel(
+            f"[bold green]✓ Created API key[/bold green]\n"
+            f"Name:   [white]{res['name']}[/white]  (ID: {res['id']})\n"
+            f"Key:    [bold cyan]{res['key']}[/bold cyan]\n"
+            f"Limits: [white]{res['rpm_limit']} req/min · {res['daily_limit']} req/day[/white]\n"
+            f"[dim]Save this key now — only its SHA-256 hash is stored in gateway.db.[/dim]",
+            border_style="green",
+            box=box.ROUNDED,
+        )
+    )
 
 
 @keys_app.command("delete")

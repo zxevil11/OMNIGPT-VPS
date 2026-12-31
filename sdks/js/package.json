@@ -1,0 +1,40 @@
+{
+  "name": "omnigpt-sdk",
+  "version": "1.0.0",
+  "description": "Official zero-dependency JavaScript/TypeScript SDK for OmniGPT VPS API Gateway (Browser, React, Next.js, Node.js, Bun, Deno).",
+  "type": "module",
+  "main": "./index.cjs",
+  "module": "./index.mjs",
+  "types": "./index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "import": "./index.mjs",
+      "require": "./index.cjs"
+    }
+  },
+  "files": [
+    "index.mjs",
+    "index.cjs",
+    "index.d.ts",
+    "README.md",
+    "examples"
+  ],
+  "keywords": [
+    "omnigpt",
+    "openai",
+    "ai",
+    "chatgpt",
+    "sdk",
+    "api-gateway"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/zxevil11/OMNIGPT-VPS.git",
+    "directory": "sdks/js"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}

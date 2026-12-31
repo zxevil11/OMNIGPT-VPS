@@ -67,8 +67,9 @@ log = setup_logging("openai_routes")
 
 openai_router = APIRouter()
 
-# Global reference — set by server.py at startup
+# Global references — set by server.py at startup
 _client = None
+_pool = None
 
 # Serialize all requests — single browser page, not thread-safe.
 # Created lazily to avoid Python 3.9 event-loop binding issues.
@@ -157,9 +158,22 @@ def _get_model_id() -> str:
 
 
 def set_openai_client(client: ChatGPTClient | ClaudeClient) -> None:
-    """Called by server.py to inject the client."""
+    """Called by server.py to inject the primary client."""
     global _client
     _client = client
+
+
+def set_openai_pool(pool: Any) -> None:
+    """Called by server.py to inject the concurrent multi-tab BrowserWorkerPool."""
+    global _pool
+    _pool = pool
+
+
+async def _get_pool_async():
+    global _pool
+    if _pool is None:
+        await _get_client_async()
+    return _pool
 
 
 async def _get_client_async() -> ChatGPTClient | ClaudeClient:
@@ -914,69 +928,117 @@ async def create_chat_completion(
     """
     OpenAI-compatible chat completions endpoint.
 
-    Converts the message array into a single prompt, sends it to ChatGPT
-    via browser automation, and returns an OpenAI-formatted response.
-    Supports tool/function calling via prompt injection and streaming (stream=True).
+    Uses the concurrent BrowserWorkerPool so multiple requests execute
+    simultaneously across parallel authenticated browser tabs with bounded
+    FIFO queueing, sticky conversation routing, and per-tab crash healing.
     """
     # ── Validate ────────────────────────────────────────────
     if not request.messages:
         raise HTTPException(status_code=400, detail="messages array cannot be empty")
 
-    client = await _get_client_async()
+    from contextlib import nullcontext
+    from src.browser.pool import PoolQueueFullError, PoolTimeoutError
 
-    async with _get_lock():
+    pool = await _get_pool_async()
+    messages = list(request.messages)
+
+    has_tool_prompt = False
+    if request.tools and request.tool_choice != "none":
+        tool_system = _build_tool_system_prompt(
+            request.tools, tool_choice=request.tool_choice
+        )
+        messages.insert(0, ChatMessage(role="system", content=tool_system))
+        has_tool_prompt = True
+
+    has_tool_msgs = any(m.role == "tool" or (m.role == "assistant" and m.tool_calls) for m in messages)
+    non_sys_pairs = [
+        (m.role, _norm_msg_text(_extract_content_text(m.content)))
+        for m in messages
+        if m.role != "system"
+    ]
+    prior_history = (
+        non_sys_pairs[:-1]
+        if (not has_tool_prompt and not has_tool_msgs and len(non_sys_pairs) >= 2 and non_sys_pairs[-1][0] == "user")
+        else None
+    )
+
+    # ── Extract attachments before leasing a worker (doesn't hold a browser tab!) ──
+    image_paths: list[str] = []
+    file_paths: list[str] = []
+    for msg in request.messages:
+        if msg.role == "user" and isinstance(msg.content, list):
+            for url in _extract_image_urls(msg.content):
+                local_path = await _download_file(url)
+                if local_path:
+                    image_paths.append(local_path)
+            for fa in _extract_file_attachments(msg.content):
+                local_path = await _download_file(fa)
+                if local_path:
+                    file_paths.append(local_path)
+
+    if image_paths or file_paths:
+        log.info(f"Extracted {len(image_paths)} image(s) and {len(file_paths)} file(s) from request")
+
+    # ── Lease a concurrent worker tab (or fallback to single-lock client) ──
+    try:
+        lease_ctx = pool.acquire(prior_history=prior_history) if pool is not None else None
+    except Exception:
+        lease_ctx = None
+
+    async def _execute_with_worker(worker: Any, client: Any) -> Any:
+        global _thread_history, _thread_message_count
         start_time = time.time()
+        worker_id = worker.worker_id if worker is not None else "worker-1"
+        if http_req:
+            http_req.state.worker_id = worker_id
 
-        # ── Build the prompt ────────────────────────────────
-        global _thread_history
-        messages = list(request.messages)
+        # Per-worker thread state (or global fallback if pool unavailable)
+        cur_count = worker.thread_message_count if worker is not None else _thread_message_count
+        cur_hist = worker.thread_history if worker is not None else _thread_history
 
-        # If tools are provided, inject tool definitions as a system prompt
-        # (unless tool_choice="none", which means ignore tools)
-        has_tool_prompt = False
-        if request.tools and request.tool_choice != "none":
-            tool_system = _build_tool_system_prompt(
-                request.tools, tool_choice=request.tool_choice
-            )
-            # Prepend as the first system message
-            messages.insert(0, ChatMessage(role="system", content=tool_system))
-            has_tool_prompt = True
+        async def _reset_worker_thread() -> None:
+            nonlocal cur_count, cur_hist
+            try:
+                await client.new_chat()
+            except Exception as e:
+                log.warning(f"[{worker_id}] new_chat() failed, retrying once: {e}")
+                try:
+                    await asyncio.sleep(1.0)
+                    await client.new_chat()
+                except Exception as e2:
+                    log.error(f"[{worker_id}] new_chat() retry failed: {e2}")
+            cur_count = 0
+            cur_hist = []
+            if worker is not None:
+                worker.reset_thread_state()
+            else:
+                _thread_message_count = 0
+                _thread_history = []
 
-        # Start a fresh conversation if thread limit reached
-        await _ensure_fresh_chat()
+        if cur_count >= _MAX_THREAD_MESSAGES:
+            await _reset_worker_thread()
 
-        # Check if this request continues the exact conversation already open in the browser tab.
-        # If so, send ONLY the latest user message instead of re-pasting the whole transcript!
-        has_tool_msgs = any(m.role == "tool" or (m.role == "assistant" and m.tool_calls) for m in messages)
-        non_sys_pairs = [
-            (m.role, _norm_msg_text(_extract_content_text(m.content)))
-            for m in messages
-            if m.role != "system"
-        ]
         is_thread_continuation = (
             not has_tool_prompt
             and not has_tool_msgs
-            and _thread_message_count > 0
-            and len(_thread_history) > 0
-            and len(non_sys_pairs) == len(_thread_history) + 1
-            and non_sys_pairs[:-1] == _thread_history
+            and cur_count > 0
+            and len(cur_hist) > 0
+            and len(non_sys_pairs) == len(cur_hist) + 1
+            and non_sys_pairs[:-1] == cur_hist
             and non_sys_pairs[-1][0] == "user"
         )
 
         if is_thread_continuation:
-            # Browser tab already has the prior turns — only send the new user message!
             last_user_msg = next(m for m in reversed(messages) if m.role == "user")
             prompt = _extract_content_text(last_user_msg.content) or ""
             log.info(
-                f"POST /v1/chat/completions (thread continuation) — model={request.model}, "
-                f"{len(request.messages)} messages, sending latest user msg ({len(prompt)} chars)"
+                f"[{worker_id}] POST /v1/chat/completions (continuation) — model={request.model}, "
+                f"{len(request.messages)} msgs, sending latest ({len(prompt)} chars)"
             )
         else:
-            # Different conversation or fresh start: reset thread if an old one is open
-            if _thread_message_count > 0 and not has_tool_msgs:
-                log.info("New conversation detected — starting fresh chat thread")
-                await _start_fresh_thread()
-            # Keep rollover transcripts compact so ProseMirror + ChatGPT stay snappy
+            if cur_count > 0 and not has_tool_msgs:
+                log.info(f"[{worker_id}] New conversation detected — starting fresh chat thread")
+                await _reset_worker_thread()
             prompt_messages = messages
             if not has_tool_prompt and not has_tool_msgs and len(messages) > 8:
                 sys_msgs = [m for m in messages if m.role == "system"]
@@ -984,92 +1046,64 @@ async def create_chat_completion(
                 prompt_messages = sys_msgs + other_msgs[-6:]
             prompt = _build_prompt(prompt_messages)
             log.info(
-                f"POST /v1/chat/completions — model={request.model}, "
-                f"{len(request.messages)} messages, prompt={len(prompt)} chars"
+                f"[{worker_id}] POST /v1/chat/completions — model={request.model}, "
+                f"{len(request.messages)} msgs, prompt={len(prompt)} chars"
             )
 
-        # ── Extract attachments from messages ──────────────
-        image_paths: list[str] = []
-        file_paths: list[str] = []
-        for msg in request.messages:
-            if msg.role == "user" and isinstance(msg.content, list):
-                # Images (OpenAI vision format)
-                image_urls = _extract_image_urls(msg.content)
-                for url in image_urls:
-                    local_path = await _download_file(url)
-                    if local_path:
-                        image_paths.append(local_path)
-                # Generic file attachments
-                file_attachments = _extract_file_attachments(msg.content)
-                for fa in file_attachments:
-                    local_path = await _download_file(fa)
-                    if local_path:
-                        file_paths.append(local_path)
-
-        all_attachment_paths = image_paths + file_paths
-        if all_attachment_paths:
-            log.info(f"Extracted {len(image_paths)} image(s) and {len(file_paths)} file(s) from request")
-
-        # ── Send to ChatGPT / Claude ────────────────────────
-        try:
-            result = await client.send_message(
-                prompt,
-                image_paths=image_paths or None,
-                file_paths=file_paths or None,
-            )
-        except RuntimeError as e:
-            err_msg = str(e).lower()
-            from src.api.server import _browser
-            if _browser and not await _browser.is_logged_in():
-                log.warning("User is not logged in to provider account")
-                raise HTTPException(
-                    status_code=401,
-                    detail="Authentication required: Not logged in. Run 'omnigpt login --web' (or '/login' in the CLI) to sign in."
+        # ── Send to ChatGPT / Claude with per-worker healing ──
+        async def _send_with_heal() -> Any:
+            nonlocal client
+            try:
+                return await client.send_message(
+                    prompt,
+                    image_paths=image_paths or None,
+                    file_paths=file_paths or None,
                 )
-            if "error state" in err_msg or "could not find chat input" in err_msg:
-                log.warning(f"Page error detected, attempting recovery: {e}")
-                if _browser and await _browser.recover_page():
-                    client._page = _browser.page
-                    try:
-                        result = await client.send_message(
-                            prompt,
-                            image_paths=image_paths or None,
-                            file_paths=file_paths or None,
-                        )
-                    except Exception as e2:
-                        log.error(f"Provider error after recovery: {e2}", exc_info=True)
-                        raise HTTPException(status_code=500, detail=f"Provider error: {str(e2)}")
-                else:
-                    raise HTTPException(status_code=503, detail="Browser page error recovery failed")
-            else:
-                log.error(f"Provider error: {e}", exc_info=True)
-                raise HTTPException(status_code=500, detail=f"Provider error: {str(e)}")
-        except Exception as e:
-            err_name = type(e).__name__
-            if "TargetClosed" in err_name or "closed" in str(e).lower():
-                log.warning(f"Browser/page crashed ({err_name}), attempting recovery...")
+            except Exception as e:
+                err_msg = str(e).lower()
+                err_name = type(e).__name__
                 from src.api.server import _browser
-                if _browser and await _browser.recover_page():
-                    client._page = _browser.page
-                    try:
-                        result = await client.send_message(
-                            prompt,
-                            image_paths=image_paths or None,
-                            file_paths=file_paths or None,
-                        )
-                    except Exception as e2:
-                        log.error(f"Provider error after crash recovery: {e2}", exc_info=True)
-                        raise HTTPException(status_code=500, detail=f"Provider error: {str(e2)}")
-                else:
-                    raise HTTPException(status_code=503, detail=f"Browser crashed and recovery failed: {err_name}")
-            else:
-                log.error(f"Provider error: {e}", exc_info=True)
+                if isinstance(e, RuntimeError) and _browser and not await _browser.is_logged_in():
+                    log.warning("User is not logged in to provider account")
+                    raise HTTPException(
+                        status_code=401,
+                        detail="Authentication required: Not logged in. Run 'omnigpt login --web' (or '/login' in the CLI) to sign in.",
+                    )
+                recoverable = (
+                    "error state" in err_msg
+                    or "could not find chat input" in err_msg
+                    or "TargetClosed" in err_name
+                    or "closed" in err_msg
+                )
+                if recoverable:
+                    log.warning(f"[{worker_id}] Recoverable tab error ({err_name}: {e}) — healing worker...")
+                    healed = False
+                    if pool is not None and worker is not None:
+                        healed = await pool.heal_worker(worker)
+                        client = worker.client
+                    elif _browser and await _browser.recover_page():
+                        client._page = _browser.page
+                        healed = True
+                    if healed:
+                        try:
+                            return await client.send_message(
+                                prompt,
+                                image_paths=image_paths or None,
+                                file_paths=file_paths or None,
+                            )
+                        except Exception as e2:
+                            log.error(f"[{worker_id}] Provider error after recovery: {e2}", exc_info=True)
+                            raise HTTPException(status_code=500, detail=f"Provider error: {str(e2)}")
+                    raise HTTPException(status_code=503, detail=f"Worker tab recovery failed: {err_name}")
+                log.error(f"[{worker_id}] Provider error: {e}", exc_info=True)
                 raise HTTPException(status_code=500, detail=f"Provider error: {str(e)}")
 
+        result = await _send_with_heal()
         response_text = result.message
+
         # Guard against occasional empty extraction right after stream finishes
         if (not response_text or not response_text.strip()) and not result.has_images:
-            log.warning("Empty response returned — waiting briefly and retrying extraction...")
+            log.warning(f"[{worker_id}] Empty response returned — waiting briefly and retrying extraction...")
             try:
                 await asyncio.sleep(0.8)
                 if Config.PROVIDER == "claude":
@@ -1079,10 +1113,9 @@ async def create_chat_completion(
                 retry_text = await _retry_extract(client.page)
                 if retry_text and retry_text.strip():
                     response_text = retry_text.strip()
-                    log.info(f"Recovered response via retry extraction ({len(response_text)} chars)")
+                    log.info(f"[{worker_id}] Recovered response via retry extraction ({len(response_text)} chars)")
                 else:
-                    # Still empty — retry send_message once cleanly
-                    log.warning("Retry extraction still empty — re-sending prompt once...")
+                    log.warning(f"[{worker_id}] Retry extraction still empty — re-sending prompt once...")
                     result = await client.send_message(
                         prompt,
                         image_paths=image_paths or None,
@@ -1090,18 +1123,29 @@ async def create_chat_completion(
                     )
                     response_text = result.message
             except Exception as retry_err:
-                log.warning(f"Empty-response recovery failed: {retry_err}")
+                log.warning(f"[{worker_id}] Empty-response recovery failed: {retry_err}")
 
         elapsed_ms = int((time.time() - start_time) * 1000)
 
-        # Record the active thread history so follow-up messages don't re-paste prior turns
+        # Record sticky per-worker history
         if not has_tool_prompt and not has_tool_msgs and response_text is not None:
-            _thread_history = non_sys_pairs + [("assistant", _norm_msg_text(response_text))]
+            new_hist = non_sys_pairs + [("assistant", _norm_msg_text(response_text))]
+            if worker is not None:
+                worker.thread_history = new_hist
+                worker.thread_message_count += 1
+            else:
+                _thread_history = new_hist
+                _increment_thread_count()
+        else:
+            if worker is not None:
+                worker.thread_message_count += 1
+            else:
+                _increment_thread_count()
 
-        # ── Detect echo (extraction grabbed sent prompt instead of reply) ──
+        # ── Detect echo ────────────────────────────────────
         _echo_markers = ["[System instruction:", "tool-calling mode", "Available functions:"]
         if response_text and has_tool_prompt and any(m in response_text for m in _echo_markers):
-            log.warning("Response appears to echo the sent prompt — retrying extraction")
+            log.warning(f"[{worker_id}] Response appears to echo the sent prompt — retrying extraction")
             try:
                 await asyncio.sleep(1.5)
                 if Config.PROVIDER == "claude":
@@ -1111,30 +1155,24 @@ async def create_chat_completion(
                 retry_text = await _retry_extract(client.page)
                 if retry_text and not any(m in retry_text for m in _echo_markers):
                     response_text = retry_text
-                    log.info(f"Retry extraction succeeded: {len(response_text)} chars")
                 else:
-                    log.warning("Retry extraction still echoed — stripping system prefix")
-                    # Last resort: try to find assistant content after the prompt
                     idx = response_text.rfind("\n\n")
                     if idx > 0:
                         tail = response_text[idx:].strip()
                         if tail and not tail.startswith("["):
                             response_text = tail
             except Exception as e:
-                log.warning(f"Retry extraction failed: {e}")
+                log.warning(f"[{worker_id}] Retry extraction failed: {e}")
 
         # ── Check for tool calls ────────────────────────────
         tool_calls = None
         finish_reason = "stop"
-
         if has_tool_prompt and request.tools:
             tool_calls = _parse_tool_calls(response_text, request.tools)
             if tool_calls:
                 finish_reason = "tool_calls"
-                # When the model calls tools, content should be null
                 response_text = None
 
-        # ── Build response ──────────────────────────────────
         prompt_tokens = _estimate_tokens(prompt)
         completion_tokens = _estimate_tokens(response_text or "")
 
@@ -1159,17 +1197,15 @@ async def create_chat_completion(
         )
 
         log.info(
-            f"Response: {elapsed_ms}ms, finish_reason={finish_reason}, "
+            f"[{worker_id}] Response: {elapsed_ms}ms, finish_reason={finish_reason}, "
             f"tokens≈{response.usage.total_tokens}"
         )
 
-        _increment_thread_count()
         if http_req:
             http_req.state.model = request.model
             http_req.state.prompt_tokens = prompt_tokens
             http_req.state.completion_tokens = completion_tokens
 
-        # ── Stream or return ────────────────────────────────
         if request.stream:
             stream_opts = getattr(request, "stream_options", None)
             include_usage = bool(isinstance(stream_opts, dict) and stream_opts.get("include_usage"))
@@ -1193,6 +1229,27 @@ async def create_chat_completion(
             )
 
         return response
+
+    if lease_ctx is not None:
+        try:
+            async with lease_ctx as worker:
+                return await _execute_with_worker(worker, worker.client)
+        except PoolQueueFullError as q_err:
+            raise HTTPException(
+                status_code=429,
+                detail=str(q_err),
+                headers={"Retry-After": "5"},
+            )
+        except PoolTimeoutError as t_err:
+            raise HTTPException(
+                status_code=503,
+                detail=str(t_err),
+                headers={"Retry-After": "5"},
+            )
+    else:
+        client = await _get_client_async()
+        async with _get_lock():
+            return await _execute_with_worker(None, client)
 
 
 @openai_router.post("/v1/completions")

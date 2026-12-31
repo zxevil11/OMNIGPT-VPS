@@ -27,18 +27,29 @@ _BROWSER_AVAILABLE = False
 try:
     from src.browser.manager import BrowserManager
     from src.browser.auto_login import ensure_logged_in
+    from src.browser.pool import BrowserWorkerPool
     from src.chatgpt.client import ChatGPTClient
     from src.claude.client import ClaudeClient
     _BROWSER_AVAILABLE = True
 except (ImportError, OSError) as _import_err:
     BrowserManager = None  # type: ignore
+    BrowserWorkerPool = None  # type: ignore
     _browser_import_error = str(_import_err)
 
 from src.config import Config
 from src.api.routes import router, set_client
-from src.api.openai_routes import openai_router, set_openai_client
+from src.api.openai_routes import openai_router, set_openai_client, set_openai_pool
 from src.api.dashboard_routes import dashboard_router
-from src.api.db import init_db, hash_key, get_api_key_by_hash, update_key_usage, log_request, check_rpm
+from src.api.db import (
+    init_db,
+    hash_key,
+    get_api_key_by_hash,
+    get_api_key_by_id,
+    update_key_usage,
+    log_request,
+    get_rpm_usage,
+    get_daily_usage,
+)
 
 
 from src.log import setup_logging
@@ -49,6 +60,7 @@ log = setup_logging("api_server")
 # Global instances — needed for lifespan
 _browser: BrowserManager | None = None
 _client = None
+_pool: BrowserWorkerPool | None = None
 
 # Live gateway runtime state (read by CLI and /api/gateway/state)
 _gateway_state: dict = {
@@ -62,8 +74,21 @@ _gateway_state: dict = {
 
 
 def get_gateway_state() -> dict:
-    """Return a snapshot of the live gateway & browser backend state."""
-    return dict(_gateway_state)
+    """Return a snapshot of the live gateway, browser, and concurrent worker pool state."""
+    snap = dict(_gateway_state)
+    if _pool is not None:
+        snap["worker_pool"] = _pool.stats()
+    else:
+        snap["worker_pool"] = {
+            "workers_max": Config.OMNIGPT_WORKERS,
+            "workers_active": 0,
+            "workers_busy": 0,
+            "workers_idle": 0,
+            "queue_depth": 0,
+            "max_queue": Config.OMNIGPT_MAX_QUEUE,
+            "requests_inflight": 0,
+        }
+    return snap
 
 
 @asynccontextmanager
@@ -85,7 +110,7 @@ async def lifespan(app: FastAPI):
     _browser_init_task = None
     if _BROWSER_AVAILABLE:
         async def init_browser_bg():
-            global _browser, _client
+            global _browser, _client, _pool
             try:
                 log.info("Starting invisible background browser for VPS gateway...")
                 _browser = BrowserManager()
@@ -133,14 +158,25 @@ async def lifespan(app: FastAPI):
                 else:
                     _client = ChatGPTClient(page)
 
+                _pool = BrowserWorkerPool(
+                    browser=_browser,
+                    primary_client=_client,
+                    max_workers=Config.OMNIGPT_WORKERS,
+                    max_queue=Config.OMNIGPT_MAX_QUEUE,
+                    queue_timeout=Config.OMNIGPT_QUEUE_TIMEOUT,
+                )
                 set_client(_client, _browser)
                 set_openai_client(_client)
+                set_openai_pool(_pool)
                 _gateway_state.update({
                     "state": "ready",
                     "logged_in": True,
                     "error": "",
                 })
-                log.info(f"API server ready - invisible browser ({_browser.launch_mode}) logged in to {provider_name}")
+                log.info(
+                    f"API server ready - invisible browser ({_browser.launch_mode}) logged in to "
+                    f"{provider_name} (worker pool max={Config.OMNIGPT_WORKERS})"
+                )
             except asyncio.CancelledError:
                 raise
             except Exception as bg_err:
@@ -173,6 +209,8 @@ async def lifespan(app: FastAPI):
         await _browser.close()
         _browser = None
         _client = None
+        _pool = None
+        set_openai_pool(None)
         log.info("Browser closed")
     _gateway_state.update({"state": "stopped", "logged_in": False})
 
@@ -237,17 +275,21 @@ class BearerTokenMiddleware:
 
         key_id = None
         key_name = None
+        rl_limit: int | None = None
+        rl_remaining: int | None = None
+        rl_reset: int | None = None
 
         authenticated = False
         auth_error_msg = ""
-        
-        if not Config.API_TOKEN:
-            # Empty API_TOKEN setting means any key or no key is accepted (permissive local mode)
+
+        if not Config.API_TOKEN and not Config.STRICT_API_AUTH:
+            # Explicit permissive mode only when STRICT_API_AUTH=false AND API_TOKEN=""
             authenticated = True
             key_name = "permissive_mode"
-        elif provided_token == Config.API_TOKEN or not Config.API_TOKEN:
+        elif provided_token and Config.API_TOKEN and provided_token == Config.API_TOKEN:
             authenticated = True
-            key_name = "legacy_master_key"
+            key_name = "master_key"
+            scope["state"]["api_key_name"] = key_name
         elif provided_token:
             hashed = hash_key(provided_token)
             key_data = get_api_key_by_hash(hashed)
@@ -257,7 +299,21 @@ class BearerTokenMiddleware:
                     if expires_at and expires_at < datetime.datetime.utcnow().isoformat():
                         auth_error_msg = "API key has expired"
                     else:
-                        if not check_rpm(key_data["id"], key_data["rpm_limit"]):
+                        rpm_limit = int(key_data.get("rpm_limit") or 60)
+                        daily_limit = int(key_data.get("daily_limit") or 0)
+                        rpm_ok, rpm_used, rpm_rem, rpm_reset = get_rpm_usage(key_data["id"], rpm_limit)
+                        daily_ok, daily_used, daily_rem = get_daily_usage(key_data["id"], daily_limit)
+                        rl_limit = rpm_limit
+                        rl_remaining = max(0, rpm_rem - 1) if rpm_ok else 0
+                        rl_reset = rpm_reset
+
+                        if not rpm_ok or not daily_ok:
+                            limit_msg = (
+                                f"Rate limit exceeded ({rpm_used}/{rpm_limit} req/min). Retry in {rpm_reset}s."
+                                if not rpm_ok
+                                else f"Daily request quota exceeded ({daily_used}/{daily_limit} req/day)."
+                            )
+                            retry_after = str(rpm_reset if not rpm_ok else 3600)
                             latency = int((time.time() - start_time) * 1000)
                             log_request(
                                 request_id=request_id,
@@ -269,13 +325,20 @@ class BearerTokenMiddleware:
                                 status=429,
                                 latency_ms=latency,
                                 client_ip=client_ip,
-                                error="Rate limit exceeded"
+                                error=limit_msg,
                             )
                             response = JSONResponse(
                                 status_code=429,
+                                headers={
+                                    "Retry-After": retry_after,
+                                    "X-Request-Id": request_id,
+                                    "X-RateLimit-Limit-Requests": str(rpm_limit),
+                                    "X-RateLimit-Remaining-Requests": "0",
+                                    "X-RateLimit-Reset-Requests": f"{rpm_reset}s",
+                                },
                                 content={
                                     "error": {
-                                        "message": "Rate limit exceeded. Please try again later.",
+                                        "message": limit_msg,
                                         "type": "rate_limit_error",
                                         "param": None,
                                         "code": "rate_limit_exceeded",
@@ -284,23 +347,27 @@ class BearerTokenMiddleware:
                             )
                             await response(scope, receive, send)
                             return
-                        
+
                         authenticated = True
                         key_id = key_data["id"]
                         key_name = key_data["name"]
                         scope["state"]["api_key_id"] = key_id
                         scope["state"]["api_key_name"] = key_name
+                        scope["state"]["rpm_limit"] = rpm_limit
+                        scope["state"]["rpm_remaining"] = rl_remaining
+                        scope["state"]["rpm_reset"] = rpm_reset
+                        scope["state"]["daily_limit"] = daily_limit
+                        scope["state"]["daily_remaining"] = max(0, daily_rem - 1) if daily_limit else None
                         update_key_usage(key_id)
                 else:
                     auth_error_msg = "API key is disabled"
-            elif provided_token.startswith("sk-") or Config.API_TOKEN in ("", "dummy123"):
-                # Permit any 'sk-' prefixed token or default master token for seamless local proxy testing
+            elif not Config.STRICT_API_AUTH and provided_token.startswith("sk-"):
                 authenticated = True
-                key_name = "master_key_fallback"
+                key_name = "permissive_sk_fallback"
             else:
-                auth_error_msg = f"Incorrect API key provided: {provided_token[:8]}..."
+                auth_error_msg = "Invalid API key provided. Create a valid sk-omni_... key via 'omnigpt keys create <name>' or /dashboard."
         else:
-            auth_error_msg = "Missing API key"
+            auth_error_msg = "Missing Authorization header (expected 'Authorization: Bearer sk-omni_...')."
 
         if not authenticated:
             latency = int((time.time() - start_time) * 1000)
@@ -314,14 +381,15 @@ class BearerTokenMiddleware:
                 status=401,
                 latency_ms=latency,
                 client_ip=client_ip,
-                error=auth_error_msg
+                error=auth_error_msg,
             )
             response = JSONResponse(
                 status_code=401,
+                headers={"X-Request-Id": request_id},
                 content={
                     "error": {
                         "message": auth_error_msg,
-                        "type": "invalid_request_error",
+                        "type": "authentication_error",
                         "param": None,
                         "code": "invalid_api_key",
                     }
@@ -331,11 +399,24 @@ class BearerTokenMiddleware:
             return
 
         response_status = 200
-        
+
         async def send_wrapper(message: dict) -> None:
             nonlocal response_status
             if message["type"] == "http.response.start":
                 response_status = message["status"]
+                extra_headers = [
+                    (b"x-request-id", request_id.encode("ascii")),
+                    (b"x-omnigpt-latency-ms", str(int((time.time() - start_time) * 1000)).encode("ascii")),
+                ]
+                worker_id = scope["state"].get("worker_id")
+                if worker_id:
+                    extra_headers.append((b"x-omnigpt-worker", str(worker_id).encode("ascii")))
+                if rl_limit is not None:
+                    extra_headers.append((b"x-ratelimit-limit-requests", str(rl_limit).encode("ascii")))
+                    extra_headers.append((b"x-ratelimit-remaining-requests", str(rl_remaining).encode("ascii")))
+                    extra_headers.append((b"x-ratelimit-reset-requests", f"{rl_reset}s".encode("ascii")))
+                message = dict(message)
+                message["headers"] = list(message.get("headers", [])) + extra_headers
             await send(message)
 
         try:
@@ -415,6 +496,25 @@ async def root_info():
     }
 
 
+@app.get("/v1/usage")
+async def api_key_usage(request: Request):
+    """Return authenticated API key quota, usage, and live concurrent worker pool capacity."""
+    key_id = getattr(request.state, "api_key_id", None)
+    key_info = get_api_key_by_id(key_id) if key_id else None
+    return {
+        "authenticated_as": getattr(request.state, "api_key_name", "master_key"),
+        "key": key_info,
+        "rate_limit": {
+            "rpm_limit": getattr(request.state, "rpm_limit", None),
+            "rpm_remaining": getattr(request.state, "rpm_remaining", None),
+            "rpm_reset_seconds": getattr(request.state, "rpm_reset", None),
+            "daily_limit": getattr(request.state, "daily_limit", None),
+            "daily_remaining": getattr(request.state, "daily_remaining", None),
+        },
+        "gateway": get_gateway_state(),
+    }
+
+
 @app.get("/healthz", include_in_schema=False)
 async def healthz():
     """Unauthenticated health-check for VPS / load-balancers / CLI."""
@@ -467,7 +567,22 @@ async def metrics():
         status = status or 200
         lines.append(f'gateway_requests_total{{provider="{provider}",endpoint="{endpoint}",status="{status}"}} {count}')
         lines.append(f'gateway_request_duration_ms_sum{{provider="{provider}",endpoint="{endpoint}",status="{status}"}} {duration}')
-        
+
+    if _pool is not None:
+        ps = _pool.stats()
+        lines.append("# HELP omnigpt_workers_active Active browser worker tabs")
+        lines.append("# TYPE omnigpt_workers_active gauge")
+        lines.append(f"omnigpt_workers_active {ps['workers_active']}")
+        lines.append("# HELP omnigpt_workers_busy Currently busy browser worker tabs")
+        lines.append("# TYPE omnigpt_workers_busy gauge")
+        lines.append(f"omnigpt_workers_busy {ps['workers_busy']}")
+        lines.append("# HELP omnigpt_queue_depth Requests waiting in worker queue")
+        lines.append("# TYPE omnigpt_queue_depth gauge")
+        lines.append(f"omnigpt_queue_depth {ps['queue_depth']}")
+        lines.append("# HELP omnigpt_requests_inflight Simultaneous requests currently executing")
+        lines.append("# TYPE omnigpt_requests_inflight gauge")
+        lines.append(f"omnigpt_requests_inflight {ps['requests_inflight']}")
+
     return Response(content="\n".join(lines) + "\n", media_type="text/plain")
 
 

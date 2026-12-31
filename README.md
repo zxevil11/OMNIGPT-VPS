@@ -5,7 +5,8 @@ Turn your ChatGPT or Claude web subscription into an **OpenAI-compatible API gat
 - **Everything in one CLI**: Run `omnigpt` — the FastAPI gateway and Chromium stealth engine launch **completely invisibly in the background** (no visible browser windows, no taskbar icons, no noisy backend logs).
 - **100% Headless VPS Ready**: Pure headless Chromium (`headless=True`) with automatic Linux VPS sandbox/SHM flags, plus optional invisible `Xvfb` virtual framebuffer support.
 - **Zero-GUI VPS Login**: Authenticate directly over SSH by pasting your session token, importing a Cookie-Editor JSON file, or copying your `browser_data` profile.
-- **OpenAI-Compatible API Built In**: While running, `http://<your-vps>:8000/v1` serves `/v1/chat/completions`, `/v1/models`, `/v1/images/generations`, `/v1/embeddings`, and `/dashboard`.
+- **OpenAI-Compatible Multi-Worker API Service**: While running, `http://<your-vps>:8000/v1` serves `/v1/chat/completions` (streaming & non-streaming), `/v1/models`, `/v1/usage`, `/v1/images/generations`, `/v1/embeddings`, and `/dashboard` with a **real multi-tab worker pool** (`OMNIGPT_WORKERS=3` concurrent tabs), bounded FIFO queue (`429`/`503` backpressure), strict `sk-omni_...` API key auth, and standard `X-RateLimit-*` / `X-Request-Id` headers.
+- **Official Zero-Dependency SDKs Included**: Ready-to-use **[Python SDK](./sdks/python)** and **[JavaScript/TypeScript SDK](./sdks/js)** (works in websites, React, Next.js, Node.js, and Python) + 100% drop-in compatibility with official OpenAI SDKs.
 
 ---
 
@@ -88,6 +89,51 @@ Environment=OMNIGPT_HOME=/root/.omnigpt-vps
 
 [Install]
 WantedBy=multi-user.target
+```
+
+---
+
+## Using as a Real API Service & Official SDKs
+
+### 1. Generate a Real API Key (with per-key RPM & daily quotas)
+```bash
+omnigpt keys create my-website --rpm 30 --daily 1000
+# -> returns sk-omni_... (only its SHA-256 hash is stored; fake sk- keys are rejected with 401)
+```
+Or manage keys, view live worker traffic, and inspect request logs in the web portal at `http://<your-vps>:8000/dashboard`.
+
+### 2. Configure Concurrent Multi-Tab Workers
+OmniGPT lazily scales up parallel browser tabs inside your logged-in session so multiple users/apps can hit the API **at the exact same time**:
+```bash
+/config set OMNIGPT_WORKERS 3      # up to 3 simultaneous AI requests in parallel (max 8)
+/config set OMNIGPT_MAX_QUEUE 50   # FIFO queue depth before returning HTTP 429 Retry-After
+```
+
+### 3. Python SDK (`sdks/python`)
+```bash
+pip install "git+https://github.com/zxevil11/OMNIGPT-VPS.git#subdirectory=sdks/python"
+```
+```python
+from omnigpt_sdk import OmniGPT
+
+ai = OmniGPT(base_url="http://YOUR_VPS_IP:8000", api_key="sk-omni_...")
+res = ai.chat("Summarize this in 1 sentence.")
+print(res.text, res.worker, res.rate_limit)
+```
+
+### 4. JavaScript / TypeScript SDK (`sdks/js` — Websites, React, Next.js, Node.js)
+```js
+import { OmniGPT } from "./sdks/js/index.mjs";
+
+const ai = new OmniGPT({ baseURL: "http://YOUR_VPS_IP:8000", apiKey: "sk-omni_..." });
+const res = await ai.chat("Hello from my website!");
+console.log(res.text, res.worker, res.requestId);
+```
+
+### 5. Drop-in Official OpenAI SDK
+```python
+from openai import OpenAI
+client = OpenAI(base_url="http://YOUR_VPS_IP:8000/v1", api_key="sk-omni_...")
 ```
 
 ---

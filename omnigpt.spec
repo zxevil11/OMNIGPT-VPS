@@ -49,6 +49,7 @@ hiddenimports = [
     "src.browser.xvfb",
     "src.browser.session_auth",
     "src.browser.web_login",
+    "src.browser.pool",
     "src.chatgpt.client",
     "src.chatgpt.detector",
     "src.claude.client",

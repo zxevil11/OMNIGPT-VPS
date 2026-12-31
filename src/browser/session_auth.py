@@ -120,7 +120,7 @@ async def import_cookies_headless(cookies: list[dict[str, Any]]) -> tuple[bool, 
     """
     browser = BrowserManager()
     try:
-        await browser.start(visible=False)
+        await browser.start(visible=False, prefer_xvfb=True)
         await browser.context.add_cookies(cookies)
         target_url = Config.provider_url()
         await browser.navigate(target_url)

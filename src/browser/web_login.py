@@ -34,7 +34,7 @@ from typing import Any, Callable, Optional
 
 import uvicorn
 from fastapi import FastAPI, HTTPException, Query, Request
-from fastapi.responses import HTMLResponse, JSONResponse, Response
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 
 from src.browser.manager import BrowserManager
 from src.config import Config
@@ -751,6 +751,14 @@ async def _run_web_browser_login_async(
 
         login_app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
         html_page = _build_remote_login_html(provider_name, token)
+
+        @login_app.get("/", include_in_schema=False)
+        async def root_redirect():
+            # Inside Google Cloud Shell (already gated by Google OAuth Web Preview),
+            # redirect `/` straight to the live Chrome login page so Web Preview is 1-click!
+            if os.environ.get("CLOUD_SHELL", "").lower() == "true":
+                return RedirectResponse(url=f"/login?token={token}")
+            raise HTTPException(status_code=403, detail="Open the tokenized /login?token=... URL printed in your terminal.")
 
         @login_app.get("/login", response_class=HTMLResponse)
         async def get_login_page(tok: str = Query(..., alias="token")):
